@@ -246,7 +246,13 @@ const PRODUCTS = {
   'Cheese plate':                     {app:'Shopify POS',         cat:'Store',       type:'Food & drink',    tax:'meal'},
   'Packaged snack':                   {app:'Shopify POS',         cat:'Store',       type:'Food & drink',    tax:'reg'},
 };
-Object.values(PRODUCTS).forEach(p=>p.override=null);
+// Tax setup: what finance expects each product to be charged. Default per product type, with per-product exceptions.
+// The tax check compares this with the tax Shopify actually charged on each order line.
+const TAX_RULES = {'Admission':'exempt','Guided tours':'exempt','Adult programs':'exempt','Family programs':'exempt','Kids & camps':'exempt',
+  'Membership':'exempt','Donation':'exempt','Catalogue':'reg','Shop':'reg','Food & drink':'meal'};
+Object.values(PRODUCTS).forEach(p=>{ p.override=null; p.taxOverride=p.tax!==TAX_RULES[p.type]?p.tax:null; p.shopTax=p.tax; delete p.tax; });
+// shopTax = how the product is set up in Shopify in this sample data, i.e. what Shopify actually charges. It doesn't change when finance edits the tax setup above.
+const taxFor = n => PRODUCTS[n].taxOverride || TAX_RULES[PRODUCTS[n].type];
 PRODUCTS['Summer Art Camp'].override='01-433200';
 const acctFor = n => PRODUCTS[n].override || RULES[PRODUCTS[n].type] || null;
 const CATS = ['Store','Tickets','Memberships','Donations'];
@@ -362,12 +368,12 @@ function buildPayout(p){
     if(o.refund){
       const rows=[]; let total=0;
       for(const [name,amt] of o.items){
-        const pr=PRODUCTS[name], a=c(amt), t=Math.round(a*RATES[pr.tax]);
-        rows.push({...pr, no:o.refund, refund:true, date:p.txDate, customer:'', channel:'', name, qty:1, price:0, gross:0, lineDisc:0, orderDisc:0, disc:0, net:-a, tax:-t, taxClass:pr.tax, expected:pr.tax, mismatch:false, refundAmt:a+t, acct:acctFor(name), payout:p.id});
+        const pr=PRODUCTS[name], cls=pr.shopTax, a=c(amt), t=Math.round(a*RATES[cls]);
+        rows.push({...pr, no:o.refund, refund:true, date:p.txDate, customer:'', channel:'', name, qty:1, price:0, gross:0, lineDisc:0, orderDisc:0, disc:0, net:-a, tax:-t, taxClass:cls, expected:taxFor(name), mismatch:cls!==taxFor(name), refundAmt:a+t, acct:acctFor(name), payout:p.id});
         total+=a+t;
       }
       tx.push(...rows); refunds+=total;
-      orders.push({no:o.refund, type:'Refund', date:p.txDate, channel:'', customer:'', charge:-total, fee:0, net:-total, lines:rows, payout:p.id, taxIssue:false});
+      orders.push({no:o.refund, type:'Refund', date:p.txDate, channel:'', customer:'', charge:-total, fee:0, net:-total, lines:rows, payout:p.id, taxIssue:rows.some(r=>r.mismatch)});
       continue;
     }
     const [no,cust,channel,items,odisc=0,label='',opt={}]=o;
@@ -376,7 +382,7 @@ function buildPayout(p){
     const base=lines.map(l=>l.gross-l.lineDisc), baseTot=base.reduce((s,x)=>s+x,0), od=c(odisc); let left=od;
     lines.forEach((l,i)=>{ const share=i===lines.length-1?left:Math.round(od*base[i]/baseTot); left-=share; l.orderDisc=share; l.net=base[i]-share; });
     // Tax: what the product setup expects vs what Shopify actually charged on the line.
-    lines.forEach(l=>{ const pr=PRODUCTS[l.name]; l.expected=(opt.ship&&pr.cat==='Store')?'oos':pr.tax; l.taxClass=l.chargedAs||l.expected; l.tax=Math.round(l.net*RATES[l.taxClass]); });
+    lines.forEach(l=>{ const pr=PRODUCTS[l.name]; const oos=opt.ship&&pr.cat==='Store'; l.expected=oos?'oos':taxFor(l.name); l.taxClass=l.chargedAs||(oos?'oos':pr.shopTax); l.tax=Math.round(l.net*RATES[l.taxClass]); });
     const charge=lines.reduce((s,l)=>s+l.net+l.tax,0);
     const fee=channel===POS?Math.round(charge*0.026)+10:Math.round(charge*0.029)+30;
     const rows=lines.map(l=>({...PRODUCTS[l.name], no, date:p.txDate, customer:cust, channel, name:l.name, qty:l.qty, price:l.price, gross:l.gross, lineDisc:l.lineDisc, orderDisc:l.orderDisc, disc:l.lineDisc+l.orderDisc, net:l.net, tax:l.tax, taxClass:l.taxClass, expected:l.expected, mismatch:l.taxClass!==l.expected, refundAmt:0, acct:acctFor(l.name), payout:p.id}));
@@ -618,6 +624,7 @@ function panelMapping(){
       coaPreview.map(r=>`<tr><td>${STATUS[r.status]}</td><td class="mono">${esc(r.code)}</td><td>${esc(r.name)}${r.status==='updated'?`<div class="sub-meta">was “${esc(r.old)}”</div>`:''}${r.status==='invalid'?'<div class="sub-meta">Not an account number in 01-000000 format</div>':''}</td><td>${esc(r.type||'')}</td></tr>`).join('')
     }</tbody></table></div>
     <div class="actions"><button class="btn primary" id="coaImport" ${ok.length?'':'disabled'}>Import ${ok.length} account${ok.length===1?'':'s'}</button><button class="btn" id="coaCancel">Cancel</button></div>`;})():'';
+const topts=(v,first)=>(first?`<option value="">${first}</option>`:'')+['exempt','reg','meal'].map(k=>`<option value="${k}"${k===v?' selected':''}>${TAX_LABEL[k]}</option>`).join('');
   const accts=Object.keys(ACCOUNTS).sort();
   const types=Object.keys(RULES);
   const prods=Object.entries(PRODUCTS).sort((x,y)=>(acctFor(x[0])?1:0)-(acctFor(y[0])?1:0)||x[1].type.localeCompare(y[1].type));
@@ -635,21 +642,21 @@ function panelMapping(){
     <div class="form-row"><input type="text" id="newCode" placeholder="01-000000" aria-label="New account number"><input type="text" id="newName" placeholder="Description" aria-label="New account description"><button class="btn" id="addAcct">Add account</button></div>
   </div>
   <div class="panel-pad block">
-    <div><h3>2. Default account by product type</h3><p class="sub-meta">Every product of this type uses this account, including new products added later in Shopify.</p></div>
-    <div class="scroll"><table><thead><tr><th>Product type</th><th>Products</th><th>Default account</th></tr></thead><tbody>${
+    <div><h3>2. Defaults by product type</h3><p class="sub-meta">Every product of this type uses this account and tax setup, including new products added later in Shopify. Tax setup is what each product should be charged; the tax check flags any order line where Shopify charged something different.</p></div>
+    <div class="scroll"><table><thead><tr><th>Product type</th><th>Products</th><th>Default account</th><th>Default tax setup</th></tr></thead><tbody>${
       types.map(t=>{const ps=Object.keys(PRODUCTS).filter(n=>PRODUCTS[n].type===t);
-        return `<tr class="${RULES[t]?'':'unm'}"><td><strong>${esc(t)}</strong></td><td class="sub-meta" style="white-space:normal">${ps.map(esc).join(', ')}</td><td><select data-rule="${esc(t)}" aria-label="Default account for ${esc(t)}">${opts(RULES[t],'No default')}</select></td></tr>`;}).join('')
+        return `<tr class="${RULES[t]?'':'unm'}"><td><strong>${esc(t)}</strong></td><td class="sub-meta" style="white-space:normal">${ps.map(esc).join(', ')}</td><td><select data-rule="${esc(t)}" aria-label="Default account for ${esc(t)}">${opts(RULES[t],'No default')}</select></td><td><select data-taxrule="${esc(t)}" aria-label="Default tax setup for ${esc(t)}">${topts(TAX_RULES[t])}</select></td></tr>`;}).join('')
     }</tbody></table></div>
   </div>
   <div class="panel-pad block">
-    <div><h3>3. Products</h3><p class="sub-meta">Products follow their type's default. Choose a different account only for exceptions.</p></div>
+    <div><h3>3. Products</h3><p class="sub-meta">Products follow their type's defaults. Choose a different account or tax setup only for exceptions, for example a packaged snack sold with food and drink but charged regular tax.</p></div>
     <div class="scroll"><table><thead><tr><th>Product or event</th><th>Source app</th><th>Type</th><th>Tax setup</th><th>Account</th><th>Comes from</th><th>Journal reference</th></tr></thead><tbody>${
       prods.map(([n,p])=>{const eff=acctFor(n), r=RULES[p.type];
-        const src=!eff?'<span class="badge warn">Needs account</span>':p.override?'<span class="badge cat">Product exception</span>':'<span class="sub-meta">Type default</span>';
-        return `<tr class="${eff?'':'unm'}"><td><strong>${esc(n)}</strong></td><td>${p.app}</td><td>${esc(p.type)}</td><td>${TAX_LABEL[p.tax]}</td><td><select data-over="${esc(n)}" aria-label="Account for ${esc(n)}">${opts(p.override,r?`Type default · ${r} ${esc(acctName(r))}`:'Choose account…')}</select></td><td>${src}</td><td class="sub-meta">${p.cat==='Memberships'||p.cat==='Donations'?'Shopify #order + donor name':esc(refFor(n,p.tax))+(p.type==='Catalogue'?' (OOS when shipped out of state)':'')}</td></tr>`;}).join('')
+        const src=!eff?'<span class="badge warn">Needs account</span>':(p.override||p.taxOverride)?`<span class="badge cat">Exception: ${[p.override&&'account',p.taxOverride&&'tax'].filter(Boolean).join(' and ')}</span>`:'<span class="sub-meta">Type defaults</span>';
+        return `<tr class="${eff?'':'unm'}"><td><strong>${esc(n)}</strong></td><td>${p.app}</td><td>${esc(p.type)}</td><td><select data-taxover="${esc(n)}" aria-label="Tax setup for ${esc(n)}">${topts(p.taxOverride,`Type default · ${TAX_LABEL[TAX_RULES[p.type]]}`)}</select></td><td><select data-over="${esc(n)}" aria-label="Account for ${esc(n)}">${opts(p.override,r?`Type default · ${r} ${esc(acctName(r))}`:'Choose account…')}</select></td><td>${src}</td><td class="sub-meta">${p.cat==='Memberships'||p.cat==='Donations'?'Shopify #order + donor name':esc(refFor(n,taxFor(n)))+(p.type==='Catalogue'?' (OOS when shipped out of state)':'')}</td></tr>`;}).join('')
     }</tbody></table></div>
   </div>
-  <p class="note">Try it: click <strong>Use your Chart of Accounts.csv</strong> and import it. Then set <strong>Family programs</strong> to 01-433800 Family. Co-Create A Family Art Adventure and Sensory Saturday pick it up, and their payouts can be exported. In the real app every change is saved with an effective date, so re-exporting an old week still uses the codes that applied then.</p>`;
+  <p class="note">Try it: click <strong>Use your Chart of Accounts.csv</strong> and import it. Then set <strong>Family programs</strong> to 01-433800 Family. Co-Create A Family Art Adventure and Sensory Saturday pick it up, and their payouts can be exported. To see the tax check react, set <strong>Wine by the glass</strong> to Regular 6.35%: order #21120 stops being flagged and order #21118 is flagged instead. In the real app every change is saved with an effective date, so re-exporting an old week still uses the codes that applied then.</p>`;
 }
 function doImport(){
   let n=0,u=0;
@@ -855,6 +862,8 @@ document.getElementById('panel').addEventListener('change',e=>{
   if(e.target.id==='txAttn'){ state.txq.attn=e.target.checked; refreshTx(); return; }
   if(e.target.id==='feLeaveOpen'){ FE.leaveOpen=e.target.checked; toast(FE.leaveOpen?'Batches stay unposted for review':'Batches will be posted automatically'); return; }
   if(e.target.id==='feSim'){ FE.simulateError=e.target.checked; return; }
+  if(e.target.dataset.taxrule!==undefined){ TAX_RULES[e.target.dataset.taxrule]=e.target.value; render(); toast('Default tax setup saved'); return; }
+  if(e.target.dataset.taxover!==undefined){ PRODUCTS[e.target.dataset.taxover].taxOverride=e.target.value||null; render(); toast(e.target.value?'Tax exception saved':'Using type default'); return; }
   if(e.target.dataset.rule!==undefined){ RULES[e.target.dataset.rule]=e.target.value||null; render(); toast('Default saved'); return; }
   if(e.target.dataset.over!==undefined){ PRODUCTS[e.target.dataset.over].override=e.target.value||null; render(); toast(e.target.value?'Exception saved':'Using type default'); return; }
 });
